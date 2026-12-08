@@ -16,16 +16,17 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+import f4.backtest as backtest
 import f4.common as common
-from f4.backtest import run_backtest
+from f4.backtest import _official_scorer_path, run_backtest
 from f4.features import SHARED_COLUMNS
+from f4.metrics import score_predictions
 from f4.models import load_model
 from f4.safety import TrainingNotAuthorizedError
 from f4.splits import make_splits
 
 
-def synthetic_project(root, *, calibrated_baseline_fixture=False, future_unavailable_target=None,
-                      deployment_extra_fit=False):
+def synthetic_project(root, *, future_unavailable_target=1_000_000):
     rows = [
         ("2026-08-01", "2026-08-02"), ("2026-08-02", "2026-08-03"),
         ("2026-08-03", "2026-08-06"), ("2026-08-04", "2026-08-08"),
@@ -33,13 +34,7 @@ def synthetic_project(root, *, calibrated_baseline_fixture=False, future_unavail
         ("2026-08-09", "2026-08-11"), ("2026-08-12", "2026-08-15"),
         ("2026-08-13", "2026-08-16"), ("2026-08-14", "2026-08-17"),
     ]
-    if calibrated_baseline_fixture:
-        # Both carriers have fitting and independent available calibration rows.
-        # Their fitting constants differ, so translation equivalence is nontrivial.
-        rows[1] = ("2026-08-02", "2026-08-02")
-        rows[3] = ("2026-08-04", "2026-08-05")
-    if future_unavailable_target is not None:
-        rows[1] = ("2026-08-02", "2026-08-20")
+    rows[1] = ("2026-08-02", "2026-08-20")
     source = pd.DataFrame("KNOWN", index=range(len(rows)), columns=SHARED_COLUMNS)
     source["pkg_no"] = [f"SMOKE_{index:04d}" for index in range(len(rows))]
     source["pkg_goods_cnt"], source["weight"] = 1.0, 0.5
@@ -47,17 +42,15 @@ def synthetic_project(root, *, calibrated_baseline_fixture=False, future_unavail
     source["sign_time"] = pd.to_datetime([row[1] for row in rows])
     source["pay_time"] = source["issue_time"] - pd.Timedelta(hours=1)
     source["y_total_hours"] = (source["sign_time"] - source["pay_time"]).dt.total_seconds() / 3600
-    if future_unavailable_target is not None:
-        source.loc[1, 'y_total_hours'] = future_unavailable_target
+    source.loc[1, 'y_total_hours'] = future_unavailable_target
     source["lgs_company_nm"] = ["A", "B"] * 5
-    if deployment_extra_fit:
-        extra = source.iloc[[0]].copy()
-        extra['pkg_no'] = 'SMOKE_C_EXTRA_FIT'
-        extra['issue_time'] = pd.Timestamp('2026-08-02')
-        extra['pay_time'] = pd.Timestamp('2026-08-01 23:00:00')
-        extra['sign_time'] = pd.Timestamp('2026-08-07')
-        extra['y_total_hours'] = 121.0
-        source = pd.concat([source, extra], ignore_index=True)
+    extra = source.iloc[[0]].copy()
+    extra['pkg_no'] = 'SMOKE_C_EXTRA_FIT'
+    extra['issue_time'] = pd.Timestamp('2026-08-02')
+    extra['pay_time'] = pd.Timestamp('2026-08-01 23:00:00')
+    extra['sign_time'] = pd.Timestamp('2026-08-07')
+    extra['y_total_hours'] = 121.0
+    source = pd.concat([source, extra], ignore_index=True)
     data_dir = root / "data"
     data_dir.mkdir()
     source.to_parquet(data_dir / "train.parquet", index=False)
@@ -66,10 +59,11 @@ def synthetic_project(root, *, calibrated_baseline_fixture=False, future_unavail
     split_path = root / "splits.yaml"
     split_path.write_text(yaml.safe_dump(splits))
     make_splits(data_dir, split_path, root / "artifacts/splits", root / "reports/splits/smoke_split.json")
-    return {"experiment": "B1", "protocol": "asof_backtest", "data_dir": str(data_dir),
+    return {"experiment": "NGBOOST", "protocol": "asof_backtest", "data_dir": str(data_dir),
             "splits": str(split_path), "artifacts_base": str(root / "artifacts"),
             "report_base": str(root / "reports"), "output_base": str(root / "outputs"),
-            "model": {"kind": "carrier_constant", "min_group_samples": 1},
+            "ngboost": {"include_right_censored": True},
+            "model": {"n_estimators": 3, "n_jobs": 1, "min_samples_leaf": 1, "minibatch_frac": 1.0},
             "execution": {"stage": "preparation", "allow_real_training": False}}
 
 
@@ -93,98 +87,61 @@ def deployment_c_config(root, original):
     return candidate
 
 
+def synthetic_score(truth, predictions):
+    return score_predictions(truth, predictions)[0], 'synthetic-scorer'
+
+
 class BacktestSmokeTests(unittest.TestCase):
-    def test_aft_dispatch_keeps_frozen_keys_and_passes_bounds_without_fitting(self):
-        self.check_survival_dispatch("aft", "XGBoostAFTModel")
+    def setUp(self):
+        self.enterContext(patch.object(backtest, '_official_scorer_path'))
+        self.enterContext(patch.object(backtest, '_official_score', side_effect=synthetic_score))
 
-    def test_ngboost_dispatch_keeps_frozen_keys_and_passes_bounds_without_fitting(self):
-        self.check_survival_dispatch("ngboost", "NGBoostSurvivalModel")
-
-    def check_survival_dispatch(self, section, model_class):
+    def test_ngboost_keeps_frozen_keys_and_passes_time_bounds(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            old_config = synthetic_project(root, future_unavailable_target=1_000_000,
-                                           deployment_extra_fit=True)
-            config = deployment_c_config(root, old_config)
-            config.update(experiment=section.upper(), model={"n_estimators": 3, "n_jobs": 1})
-            runs, calls = [], []
+            original = synthetic_project(root)
+            config = deployment_c_config(root, original)
+            expected_fit = ["SMOKE_0000", "SMOKE_C_EXTRA_FIT", "SMOKE_0001"]
+            expected_encoder = expected_fit[:2]
 
             def inspect_fit(model, matrix, lower, upper, *, pkg_ids, encoder_fit_ids_sha256):
-                ids = pkg_ids.tolist()
+                from f4.features import pkg_ids_sha256
+
+                self.assertEqual(pkg_ids.tolist(), expected_fit)
+                self.assertEqual(lower.tolist(), [25., 121., 145.])
+                self.assertEqual(upper.tolist(), [25., 121., float("inf")])
+                self.assertEqual(encoder_fit_ids_sha256, pkg_ids_sha256(expected_encoder))
                 self.assertEqual(matrix.attrs["feature_fit_ids_sha256"], encoder_fit_ids_sha256)
-                calls.append((ids, lower.tolist(), upper.tolist()))
                 model.training_ids_sha256_ = matrix.attrs["pkg_ids_sha256"]
                 return model
 
-            model_path = f"f4.{section}_model.{model_class}"
-            with patch(f"{model_path}.fit", autospec=True, side_effect=inspect_fit), \
-                    patch(f"{model_path}.predict", autospec=True,
-                          side_effect=lambda model, matrix: [24.] * len(matrix)):
-                for suffix, include in [("EXACT", False), ("CENSORED", True)]:
-                    config[section] = {"include_right_censored": include}
-                    run_id = f"SMOKE_{section.upper()}_{suffix}"
-                    runs.append(run_backtest(deepcopy(config), "dev_1", run_id, synthetic=True))
-            exact, censored = runs
-            self.assertEqual(calls[0], (["SMOKE_0000", "SMOKE_C_EXTRA_FIT"], [25., 121.], [25., 121.]))
-            self.assertEqual(calls[1], (calls[0][0] + ["SMOKE_0001"], [25., 121., 145.],
-                                        [25., 121., float("inf")]))
-            for phase in ("fit", "cal", "eval"):
-                self.assertEqual(exact["source"]["cohort_keys"][phase], censored["source"]["cohort_keys"][phase])
-            training_key = f"{section}_training"
-            self.assertEqual(exact[training_key]["encoder_fit_ids_sha256"],
-                             censored[training_key]["encoder_fit_ids_sha256"])
-            self.assertEqual(exact["artifacts"]["encoder"]["sha256"], censored["artifacts"]["encoder"]["sha256"])
-            self.assertEqual(censored[training_key]["training_n"], 3)
-            self.assertEqual(censored["evaluation_diagnostics"],
+            with patch.object(backtest.NGBoostSurvivalModel, "fit", autospec=True, side_effect=inspect_fit), \
+                    patch.object(backtest.NGBoostSurvivalModel, "predict", autospec=True,
+                                 side_effect=lambda model, matrix: [24.] * len(matrix)):
+                run = run_backtest(config, "dev_1", "SMOKE_CENSORED", synthetic=True)
+            source = run["source"]
+            self.assertEqual(source["times"]["model_fit_time"], "2026-08-08T00:00:00")
+            reference = json.loads((root / "reports/splits/smoke_split.json").read_text())
+            for phase in ("cal", "eval"):
+                self.assertEqual(source["cohort_keys"][phase]["file_sha256"],
+                                 reference["folds"]["dev_1"]["artifacts"][phase]["file_sha256"])
+            self.assertEqual(run["ngboost_training"]["exact_n"], 2)
+            self.assertEqual(run["ngboost_training"]["right_censored_n"], 1)
+            self.assertEqual(run["ngboost_training"]["training_n"], 3)
+            self.assertEqual(run["evaluation_diagnostics"],
                              {"MAE": 265., "mean_pred_hours": 24., "severe_rate": 1.})
-            artifact = censored["source"]["cohort_keys"][f"{section}_censored_fit"]
-            self.assertEqual(pd.read_parquet(artifact["path"])["pkg_no"].tolist(), ["SMOKE_0001"])
+            censored = source["cohort_keys"]["ngboost_censored_fit"]
+            self.assertEqual(pd.read_parquet(censored["path"])["pkg_no"].tolist(), ["SMOKE_0001"])
 
-    def test_survival_preparation_configs_reject_real_training_before_inputs(self):
-        for section in ("aft", "ngboost"):
-            for suffix in ("exact", "censored"):
-                path = ROOT / "configs" / "training" / f"deploy_C_{section}_{suffix}.yaml"
-                config = yaml.safe_load(path.read_text(encoding="utf-8"))
-                for fold in ("dev_1", "dev_2"):
-                    with self.subTest(config=path.name, fold=fold), patch("f4.backtest._prepare_inputs") as prepare:
-                        with self.assertRaises(TrainingNotAuthorizedError):
-                            run_backtest(config, fold, "unused", execute_training=True)
-                        prepare.assert_not_called()
-
-    def test_deployment_c_admits_available_old_fit_labels_and_keeps_cal_eval(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            old_config = synthetic_project(root, calibrated_baseline_fixture=True,
-                                           deployment_extra_fit=True)
-            new_config = deployment_c_config(root, old_config)
-            old_config.update(experiment='B1C', calibration={'min_group_samples': 1})
-            new_config.update(experiment='B1C', calibration={'min_group_samples': 1})
-            old = run_backtest(old_config, 'dev_1', 'SMOKE_F_CUTOFF', synthetic=True)
-            new = run_backtest(new_config, 'dev_1', 'SMOKE_C_CUTOFF', synthetic=True)
-            self.assertEqual(old['cohort_n']['fit'], 2)
-            self.assertEqual(new['cohort_n']['fit'], 3)
-            self.assertEqual(load_model(old['artifacts']['model']['path']).predict(['A', 'B']).tolist(), [25.0, 1.0])
-            self.assertEqual(load_model(new['artifacts']['model']['path']).predict(['A', 'B']).tolist(), [121.0, 1.0])
-            self.assertEqual(old['cohort_n']['cal'], new['cohort_n']['cal'])
-            self.assertEqual(old['cohort_n']['eval'], new['cohort_n']['eval'])
-            self.assertEqual(new['protocol'], 'asof_deploy_C_v1')
-            self.assertEqual(new['source']['times']['model_fit_time'], '2026-08-08T00:00:00')
-            for phase in ['cal', 'eval']:
-                self.assertEqual(old['source']['cohort_keys'][phase]['file_sha256'],
-                                 new['source']['cohort_keys'][phase]['file_sha256'])
-            old_pred = pd.read_csv(old['predictions']['path'])
-            new_pred = pd.read_csv(new['predictions']['path'])
-            pd.testing.assert_frame_equal(old_pred, new_pred, check_exact=False, atol=1e-10, rtol=0)
-
-    def test_deployment_c_unavailable_target_poison_does_not_change_predictions(self):
+    def test_unavailable_target_does_not_change_ngboost_predictions(self):
         predictions = []
         for poison in [-9999.0, 9999999.0]:
             with TemporaryDirectory() as directory:
                 root = Path(directory)
                 config = deployment_c_config(root, synthetic_project(root, future_unavailable_target=poison))
-                config.update(experiment='B1C', calibration={'min_group_samples': 1})
                 result = run_backtest(config, 'dev_1', 'SMOKE_C_POISON', synthetic=True)
-                self.assertEqual(result['cohort_n']['fit'], 1)
+                self.assertEqual(result['cohort_n']['fit'], 2)
+                self.assertEqual(result['ngboost_training']['right_censored_n'], 1)
                 predictions.append(pd.read_csv(result['predictions']['path']))
         pd.testing.assert_frame_equal(predictions[0], predictions[1])
 
@@ -193,7 +150,7 @@ class BacktestSmokeTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             config = deployment_c_config(root, synthetic_project(root))
-            config['protocol'] = 'asof_backtest'
+            config['splits'] = str(root / 'splits.yaml')
             reads = []
             original = pd.read_parquet
 
@@ -206,8 +163,8 @@ class BacktestSmokeTests(unittest.TestCase):
                     run_backtest(config, 'dev_1', 'SMOKE_PROTOCOL_MISMATCH', synthetic=True)
             self.assertFalse(any('sign_time' in columns or 'y_total_hours' in columns for columns in reads))
         with patch.object(implementation.pd, 'read_parquet') as read:
-            with self.assertRaisesRegex(ValueError, 'Unknown backtest protocol'):
-                run_backtest({'protocol': 'unknown', 'experiment': 'B1'}, 'dev_1',
+            with self.assertRaisesRegex(ValueError, 'deployment-C protocol'):
+                run_backtest({'protocol': 'unknown', 'experiment': 'NGBOOST'}, 'dev_1',
                              'SMOKE_UNKNOWN_PROTOCOL', synthetic=True)
             read.assert_not_called()
 
@@ -249,7 +206,7 @@ class BacktestSmokeTests(unittest.TestCase):
                         implementation._prepare_inputs(config, 'dev_1', synthetic=True)
                     path = root / 'preflight.yaml'
                     path.write_text(yaml.safe_dump(config))
-                    arguments = ['backtest.py', '--config', str(path), '--dry-run',
+                    arguments = ['backtest.py', '--config', str(path), '--dry-run', '--fold', 'dev_1',
                                  '--run-id', 'SMOKE_REFERENCE_PREFLIGHT']
                     with patch.object(sys, 'argv', arguments), patch.object(cli, 'atomic_write_json') as write:
                         with self.assertRaisesRegex(ValueError, '[Rr]eference'):
@@ -260,7 +217,7 @@ class BacktestSmokeTests(unittest.TestCase):
     def test_cli_rejects_training_with_preparation_config(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'preparation.yaml'
-            path.write_text(yaml.safe_dump({'experiment': 'B1', 'data_dir': '/does/not/exist',
+            path.write_text(yaml.safe_dump({'experiment': 'NGBOOST', 'data_dir': '/does/not/exist',
                 'execution': {'stage': 'preparation', 'allow_real_training': False}}))
             result = subprocess.run([sys.executable, str(ROOT / 'scripts/backtest.py'),
                                      '--config', str(path), '--execute-training',
@@ -271,7 +228,7 @@ class BacktestSmokeTests(unittest.TestCase):
             self.assertFalse((ROOT / 'reports/runs/FORBIDDEN_SMOKE_CLI').exists())
 
     def test_real_training_is_blocked_before_data_access(self):
-        config = {"experiment": "B1", "data_dir": "/does/not/exist",
+        config = {"experiment": "NGBOOST", "data_dir": "/does/not/exist",
                   "execution": {"stage": "preparation", "allow_real_training": False}}
         with self.assertRaises(TrainingNotAuthorizedError):
             run_backtest(config, "dev_1", "forbidden")
@@ -281,35 +238,35 @@ class BacktestSmokeTests(unittest.TestCase):
         with self.assertRaises(TrainingNotAuthorizedError):
             run_backtest(config, "dev_1", "forbidden", execute_training=True)
 
-    def test_synthetic_b1_end_to_end_and_no_overwrite(self):
+    def test_ngboost_end_to_end_and_no_overwrite(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            config = synthetic_project(root)
-            result = run_backtest(config, "dev_1", "SMOKE_B1_dev_1", synthetic=True)
+            config = deployment_c_config(root, synthetic_project(root))
+            run_id = "SMOKE_NGBOOST_DEV_1"
+            result = run_backtest(config, "dev_1", run_id, synthetic=True)
             self.assertEqual(result["status"], "complete")
             self.assertTrue(result["synthetic"])
             self.assertTrue(result["not_competition_result"])
             self.assertEqual(result["metrics"], result["official_metrics"])
-            prediction = pd.read_csv(root / "outputs/runs/SMOKE_B1_dev_1/predictions.csv", dtype={"pkg_no": "string"})
+            prediction = pd.read_csv(result["predictions"]["path"], dtype={"pkg_no": "string"})
             self.assertEqual(prediction["pkg_no"].tolist(), ["SMOKE_0005", "SMOKE_0006"])
+            self.assertEqual(prediction.columns.tolist(), ["pkg_no", "pred_hours"])
             self.assertTrue((prediction["pred_hours"] > 0).all())
-            self.assertEqual(prediction["pred_hours"].tolist(), [25.0, 25.0])
-            manifest = json.loads((root / "reports/runs/SMOKE_B1_dev_1/run_manifest.json").read_text())
+            manifest = json.loads((root / "reports/runs" / run_id / "run_manifest.json").read_text())
             self.assertEqual(manifest['source_at_start']['snapshot_sha256'],
                              manifest['source_at_finish']['snapshot_sha256'])
-            self.assertEqual(manifest['code_files_sha256']['models.py'],
-                             manifest['source_at_start']['files_sha256']['src/f4/models.py'])
-            self.assertIn("model", manifest["artifacts"])
-            self.assertNotIn("calibrator", manifest["artifacts"])
-            self.assertFalse((root / "outputs/runs/SMOKE_B1_dev_1/calibration_base_predictions.csv").exists())
-            self.assertNotIn("y_total_hours", (root / "outputs/runs/SMOKE_B1_dev_1/predictions.csv").read_text())
+            self.assertEqual(manifest['code_files_sha256']['censoring.py'],
+                             manifest['source_at_start']['files_sha256']['src/f4/censoring.py'])
+            self.assertEqual(set(manifest["artifacts"]), {"model", "encoder"})
+            model = load_model(result["artifacts"]["model"]["path"])
+            self.assertEqual(model.training_rows_, 3)
             with self.assertRaises(FileExistsError):
-                run_backtest(config, "dev_1", "SMOKE_B1_dev_1", synthetic=True)
+                run_backtest(config, "dev_1", run_id, synthetic=True)
 
     def test_smoke_flag_does_not_authorize_real_keys_or_large_models(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            config = synthetic_project(root)
+            config = deployment_c_config(root, synthetic_project(root))
             path = Path(config["data_dir"]) / "train.parquet"
             source = pd.read_parquet(path)
             source.loc[0, "pkg_no"] = "REAL_0000"
@@ -322,105 +279,32 @@ class BacktestSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(TrainingNotAuthorizedError, "200 total input rows"):
                 run_backtest(config, "dev_1", "large_input", synthetic=True)
             model_config = deepcopy(config)
-            model_config.update(experiment="M1", model={"n_estimators": 6, "n_jobs": 1})
+            model_config["model"]["n_estimators"] = 6
             with self.assertRaisesRegex(TrainingNotAuthorizedError, "five rounds"):
                 run_backtest(model_config, "dev_1", "large_model", synthetic=True)
-            model_config['model'] = {'n_estimators': 5, 'n_jobs': 1, 'num_iterations': 800}
-            with self.assertRaisesRegex(ValueError, 'iteration aliases'):
-                run_backtest(model_config, 'dev_1', 'alias_bypass', synthetic=True)
-            with self.assertRaises(TrainingNotAuthorizedError):
+            model_config["model"].update(n_estimators=5, num_iterations=800)
+            with self.assertRaisesRegex(ValueError, "Unsupported NGBoost"):
+                run_backtest(model_config, "dev_1", "alias_bypass", synthetic=True)
+            with self.assertRaisesRegex(TrainingNotAuthorizedError, "holdout"):
                 run_backtest(config, "holdout", "holdout_smoke", synthetic=True)
 
-    def test_synthetic_m2_connects_encoder_model_and_independent_calibration(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            config = synthetic_project(root)
-            config.update(experiment='M2', model={'n_estimators': 5, 'n_jobs': 1,
-                                                 'min_child_samples': 1, 'num_leaves': 3},
-                          calibration={'min_group_samples': 1})
-            result = run_backtest(config, 'dev_1', 'SMOKE_M2_dev_1', synthetic=True)
-            self.assertEqual(result['status'], 'complete')
-            self.assertEqual(set(result['artifacts']), {'model', 'encoder', 'calibrator'})
-            self.assertEqual(result['model_fit_ids_sha256'], result['calibration_fit_ids_sha256'])
-            self.assertEqual(result['metrics'], result['official_metrics'])
-            self.assertTrue((root / 'outputs/runs/SMOKE_M2_dev_1/calibration_base_predictions.csv').exists())
+    def test_backtest_rejects_an_exact_only_config_before_training(self):
+        config = {'experiment': 'NGBOOST', 'protocol': 'asof_deploy_C_v1',
+                  'ngboost': {'include_right_censored': False}}
+        with patch.object(backtest, '_prepare_inputs') as prepare:
+            with self.assertRaisesRegex(ValueError, 'include_right_censored: true'):
+                run_backtest(config, 'dev_1', 'SMOKE_EXACT_ONLY', synthetic=True)
+            prepare.assert_not_called()
 
-    def test_calibrated_baselines_share_m2_cohorts_and_translation_equivalence(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            config = synthetic_project(root, calibrated_baseline_fixture=True)
-            results, predictions, bases = {}, {}, {}
-            for experiment, kind in [('B0C', 'global_constant'), ('B1C', 'carrier_constant'), ('M2', None)]:
-                candidate = deepcopy(config)
-                candidate.update(experiment=experiment, calibration={'min_group_samples': 1})
-                candidate['model'] = ({'kind': kind, 'min_group_samples': 1} if kind else
-                                      {'n_estimators': 5, 'n_jobs': 1, 'min_child_samples': 1, 'num_leaves': 3})
-                run_id = f'SMOKE_{experiment}_FAIR'
-                result = run_backtest(candidate, 'dev_1', run_id, synthetic=True)
-                results[experiment] = result
-                predictions[experiment] = pd.read_csv(root / 'outputs/runs' / run_id / 'predictions.csv')
-                bases[experiment] = pd.read_csv(root / 'outputs/runs' / run_id / 'calibration_base_predictions.csv')
-                self.assertEqual(result['metrics'], result['official_metrics'])
-                self.assertEqual(result['model_fit_ids_sha256'], result['calibration_fit_ids_sha256'])
-                self.assertEqual(result['calibration_base_model_sha256'], result['artifacts']['model']['sha256'])
-                self.assertIn('calibrator', result['artifacts'])
-                self.assertEqual(bases[experiment]['pkg_no'].tolist(), ['SMOKE_0002', 'SMOKE_0003'])
-            for result in results.values():
-                self.assertEqual(result['source'], results['M2']['source'])
-                self.assertEqual(result['cohort_n'], results['M2']['cohort_n'])
-                self.assertEqual(result['calibration_ids_sha256'], results['M2']['calibration_ids_sha256'])
-            self.assertNotEqual(bases['B0C']['pred_hours'].tolist(), bases['B1C']['pred_hours'].tolist())
-            # Direct per-carrier calibration commitments: B=25h, A=73h.
-            self.assertEqual(predictions['B0C']['pred_hours'].tolist(), [25.0, 73.0])
-            pd.testing.assert_frame_equal(predictions['B0C'], predictions['B1C'])
-            baseline = load_model(results['B1C']['artifacts']['model']['path'])
-            self.assertEqual(baseline.predict(['B', 'A']).tolist(), [1.0, 25.0])
-
-    def test_calibrated_baseline_still_rejects_fit_calibration_overlap(self):
-        import f4.backtest as implementation
-        original = implementation._prepare_inputs
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            config = synthetic_project(root, calibrated_baseline_fixture=True)
-            config.update(experiment='B1C', calibration={'min_group_samples': 1})
-
-            def overlapping_inputs(*args):
-                provenance, cohorts, report = original(*args)
-                cohorts['cal'] = cohorts['cal'].copy()
-                cohorts['cal'].loc[0, 'pkg_no'] = cohorts['fit']['pkg_no'].iloc[0]
-                return provenance, cohorts, report
-
-            with patch.object(implementation, '_prepare_inputs', side_effect=overlapping_inputs):
-                with self.assertRaisesRegex(ValueError, 'must not overlap'):
-                    run_backtest(config, 'dev_1', 'SMOKE_B1C_OVERLAP', synthetic=True)
-            manifest = json.loads((root / 'reports/runs/SMOKE_B1C_OVERLAP/run_manifest.json').read_text())
-            self.assertEqual(manifest['status'], 'failed')
-            self.assertFalse((root / 'outputs/runs/SMOKE_B1C_OVERLAP/predictions.csv').exists())
-
-    def test_cli_preflight_selects_correct_calibrated_baseline_kind(self):
-        specification = importlib.util.spec_from_file_location('f4_backtest_cli_test', ROOT / 'scripts/backtest.py')
-        cli = importlib.util.module_from_spec(specification)
-        specification.loader.exec_module(cli)
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            config = synthetic_project(root)
-            for experiment, kind in [('B0C', 'global'), ('B1C', 'carrier')]:
-                config['experiment'] = experiment
-                config['model']['kind'] = kind + '_constant'
-                path = root / f'{experiment}.yaml'
-                path.write_text(yaml.safe_dump(config))
-                arguments = ['backtest.py', '--config', str(path), '--dry-run', '--run-id', f'SMOKE_PREFLIGHT_{experiment}']
-                with patch.object(sys, 'argv', arguments), patch('f4.models.QuantileBaseline') as baseline, \
-                        patch.object(cli, 'atomic_write_json') as write, patch('builtins.print'):
-                    # No test.parquet is supplied: preflight reports missing input without fitting.
-                    self.assertEqual(cli.main(), 1)
-                    baseline.assert_called_once_with(kind=kind, min_group_samples=1)
-                    self.assertEqual(write.call_args.args[1]['experiment'], experiment)
-                    baseline.return_value.fit.assert_not_called()
-                    config['model']['kind'] = 'carrier_constant' if kind == 'global' else 'global_constant'
-                    path.write_text(yaml.safe_dump(config))
-                    with self.assertRaisesRegex(ValueError, 'kind disagrees'):
-                        cli.main()
+    def test_missing_official_scorer_does_not_start_training(self):
+        config = {'experiment': 'NGBOOST', 'protocol': 'asof_deploy_C_v1',
+                  'ngboost': {'include_right_censored': True}, 'model': {'n_estimators': 3}}
+        with TemporaryDirectory() as directory, patch.object(backtest, 'PROJECT_ROOT', Path(directory)), \
+                patch.object(backtest, '_official_scorer_path', _official_scorer_path), \
+                patch.object(backtest, '_prepare_inputs') as prepare:
+            with self.assertRaisesRegex(FileNotFoundError, 'verify_archive.py --extract'):
+                run_backtest(config, 'dev_1', 'SMOKE_NO_SCORER', synthetic=True)
+            prepare.assert_not_called()
 
     def test_source_drift_after_scoring_invalidates_completed_backtest(self):
         import f4.backtest as implementation
@@ -441,7 +325,7 @@ class BacktestSmokeTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            config = synthetic_project(root)
+            config = deployment_c_config(root, synthetic_project(root))
             with patch.object(common, 'source_snapshot', side_effect=observed_source), \
                     patch.object(implementation, 'score_predictions', side_effect=score_then_drift):
                 with self.assertRaises(common.ExecutionInvalidatedError):

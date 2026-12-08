@@ -1,4 +1,4 @@
-"""Validate a preparation plan or execute an explicitly authorized backtest."""
+"""Check or train the right-censored NGBoost model on a frozen development fold."""
 
 import argparse
 import json
@@ -15,7 +15,7 @@ from f4.safety import require_preparation_mode
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
-    parser.add_argument('--fold', default='dev_1')
+    parser.add_argument('--fold', default='dev_2', choices=('dev_1', 'dev_2'))
     parser.add_argument('--run-id')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true')
@@ -33,18 +33,16 @@ def main():
         result = run_backtest(config, args.fold, args.run_id, execute_training=True)
         print(json.dumps(result, ensure_ascii=False, default=str))
         return 0
-    if config.get('execution', {}).get('allow_real_training') is not False:
-        raise ValueError('Preparation config must explicitly set allow_real_training: false')
-    split_path = project_path(config['splits'])
+    from f4.backtest import _safe_id, validate_ngboost_config
+    validate_ngboost_config(config, args.fold)
+    split_path = project_path(config.get('splits', 'configs/splits_deploy_C.yaml'))
     splits = yaml.safe_load(split_path.read_text())
-    from f4.splits import (validate_config, canonical_split_config,
-                           verify_split_reference, LEGACY_PROTOCOL)
+    from f4.splits import validate_config, canonical_split_config, verify_split_reference
     _, holdout_spec, development = validate_config(splits)
-    if config.get('protocol', LEGACY_PROTOCOL) != holdout_spec.protocol:
+    if config['protocol'] != holdout_spec.protocol:
         raise ValueError('Experiment protocol does not match frozen split protocol')
     split_id = splits['split_id']
     fold_names = {fold['name'] for fold in splits['development']}
-    fold_names.add('holdout')
     if args.fold not in fold_names:
         raise ValueError(f'Unknown fold: {args.fold}')
     base = project_path(config.get('artifacts_base', 'artifacts')) / 'splits' / split_id
@@ -54,30 +52,10 @@ def main():
     required = [data_dir / 'train.parquet', data_dir / 'test.parquet',
                 base / 'holdout_ids.parquet',
                 split_report_path]
-    from f4.models import ConditionalQuantileModel, QuantileBaseline
-    experiment = str(config.get('experiment', '')).upper()
-    if experiment not in {'B0', 'B1', 'B0C', 'B1C', 'M1', 'M2', 'AFT', 'NGBOOST'}:
-        raise ValueError('Unknown backtest experiment')
-    params = dict(config.get('model', {}))
-    if experiment in {'AFT', 'NGBOOST'}:
-        from f4.backtest import validate_survival_config
-        validate_survival_config(config, args.fold)
-    elif experiment in {'M1', 'M2'}:
-        if params.pop('alphas', [.9, .97]) != [.9, .97]:
-            raise ValueError('M1/M2 require quantiles .90 and .97')
-        ConditionalQuantileModel(params)  # Constructor only, never fit.
-    else:
-        kind = 'global' if experiment in {'B0', 'B0C'} else 'carrier'
-        if params.get('kind', kind) not in {kind, kind + '_constant'}:
-            raise ValueError('Baseline model kind disagrees with the experiment name')
-        if list(params.get('quantiles', [.90, .97])) != [.90, .97]:
-            raise ValueError('Baselines use the fixed 0.90/0.97 commitment rule')
-        QuantileBaseline(kind=kind,
-                         min_group_samples=params.get('min_group_samples', 200))
     report = {
         'created_at': timestamp(), 'stage': 'preparation', 'dry_run': True,
         'formal_training_started': False, 'validation_scored': False,
-        'experiment': experiment, 'fold': args.fold, 'split_id': split_id,
+        'experiment': 'NGBOOST', 'fold': args.fold, 'split_id': split_id,
         'protocol': holdout_spec.protocol,
         'config_sha256': sha256_file(path), 'splits_config_sha256': sha256_file(split_path),
         'config_snapshot': config,
@@ -105,9 +83,7 @@ def main():
         report['calibration_mature_fraction'] = detail['calibration_maturity']['mature_fraction']
         report['calibration_selection_bias_warning'] = (
             'As-of labels omit some slow parcels; maturity fraction does not prove unbiased calibration.')
-    run_id = args.run_id or f"preflight_{config['experiment']}_{args.fold}"
-    if Path(run_id).name != run_id or run_id in {'.', '..'}:
-        raise ValueError('run_id must be a single safe path component')
+    run_id = _safe_id(args.run_id or f'preflight_NGBOOST_{args.fold}', 'run ID')
     out = project_path('reports/preparation') / f'{run_id}.json'
     if out.exists():
         raise FileExistsError(f'Existing plan report must not be overwritten: {out}')

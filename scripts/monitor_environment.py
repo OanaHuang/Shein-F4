@@ -20,12 +20,14 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "reports/environment_check.json"
 PACKAGES = {
+    "ngboost": "ngboost",
     "numpy": "numpy",
     "pandas": "pandas",
     "pyarrow": "pyarrow",
-    "lightgbm": "lightgbm",
+    "PyYAML": "yaml",
     "scikit-learn": "sklearn",
-    "pyyaml": "yaml",
+    "scipy": "scipy",
+    "threadpoolctl": "threadpoolctl",
 }
 
 
@@ -35,6 +37,7 @@ def timestamp() -> str:
 
 def save(report: dict) -> None:
     report["checked_at"] = timestamp()
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
     pending = REPORT.with_suffix(".json.tmp")
     pending.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     pending.replace(REPORT)
@@ -84,25 +87,6 @@ def verify(report: dict) -> None:
             versions[name] = None
     report["packages"] = versions
     report["pip_process_running"] = False
-    report["pip_exit_code"] = None
-    report["pip_exit_code_note"] = "The observed pip process is not a child of this monitor."
-    if all(versions.values()):
-        freeze = subprocess.run(
-            [sys.executable, "-m", "pip", "freeze"], cwd=ROOT,
-            text=True, capture_output=True, timeout=60,
-        )
-        if freeze.returncode == 0:
-            # Direct local wheel URLs from pip freeze are not portable to another
-            # machine. Provenance/hashes remain in the wheel manifests instead.
-            locked = sorted(
-                f"{dist.metadata['Name']}=={dist.version}"
-                for dist in importlib.metadata.distributions()
-                if dist.metadata.get('Name') and dist.metadata['Name'].lower()
-                not in {'pip', 'setuptools', 'wheel', 'shein-f4'}
-            )
-            (ROOT / "requirements.lock.txt").write_text('\n'.join(locked) + '\n')
-            report["requirements_lock_written"] = True
-
     checks = {}
     for package, module in PACKAGES.items():
         checks[package] = run_check(
@@ -111,25 +95,32 @@ def verify(report: dict) -> None:
         )
     report["import_checks"] = checks
     report["imports_verified"] = all(check["passed"] for check in checks.values())
-    report["lightgbm_training_check"] = run_check("""
+    report["ngboost_training_check"] = run_check("""
 import json
 import numpy as np
-from lightgbm import LGBMRegressor
+from ngboost import NGBSurvival
+from ngboost.distns import LogNormal
+from sklearn.tree import DecisionTreeRegressor
+from threadpoolctl import threadpool_limits
+
 rng = np.random.default_rng(2026)
 x = rng.normal(size=(100, 4)).astype(np.float32)
 y = 10 + 2 * x[:, 0] + rng.random(100)
-model = LGBMRegressor(objective='quantile', alpha=0.9, n_estimators=5,
-                     num_leaves=7, min_child_samples=5, n_jobs=1,
-                     force_col_wise=True, verbosity=-1, random_state=2026)
-model.fit(x, y)
-pred = model.predict(x[:5])
-assert pred.shape == (5,) and np.isfinite(pred).all()
-print(json.dumps({'rows': 100, 'features': 4, 'trees': 5,
-                  'prediction_min': float(pred.min()),
-                  'prediction_max': float(pred.max()),
+censor = (np.arange(len(y)) % 4 == 0)
+model = NGBSurvival(Dist=LogNormal, Base=DecisionTreeRegressor(max_depth=3),
+                    n_estimators=5, random_state=2026, verbose=False)
+with threadpool_limits(limits=1):
+    model.fit(x, T=y, E=(~censor).astype(np.uint8))
+    distribution = model.pred_dist(x[:5])
+    q90 = distribution.ppf(0.90)
+    q97 = distribution.ppf(0.97)
+assert q90.shape == q97.shape == (5,)
+assert np.isfinite(q90).all() and np.isfinite(q97).all()
+assert (q90 > 0).all() and (q97 >= q90).all()
+print(json.dumps({'rows': 100, 'censored_rows': int(censor.sum()), 'rounds': 5,
                   'purpose': 'synthetic environment check; no F4 data used'}))
 """)
-    report["lightgbm_training_verified"] = report["lightgbm_training_check"]["passed"]
+    report["ngboost_training_verified"] = report["ngboost_training_check"]["passed"]
     dependency_check = subprocess.run(
         [sys.executable, "-m", "pip", "check"], cwd=ROOT,
         text=True, capture_output=True, timeout=60,
@@ -141,7 +132,7 @@ print(json.dumps({'rows': 100, 'features': 4, 'trees': 5,
     }
     if not all(versions.values()):
         report["status"] = "installation_incomplete"
-    elif report["imports_verified"] and report["lightgbm_training_verified"] and report["dependency_check"]["passed"]:
+    elif report["imports_verified"] and report["ngboost_training_verified"] and report["dependency_check"]["passed"]:
         report["status"] = "ready"
     else:
         report["status"] = "installed_with_runtime_errors"
@@ -159,17 +150,15 @@ def main() -> None:
         "python": sys.version,
         "python_executable": sys.executable,
         "architecture": platform.machine(),
-        "venv": str(ROOT / ".venv"),
+        "venv": sys.prefix,
         "installation_scope": "project virtual environment only",
-        "requirements_source": "requirements.txt",
         "pip_pid": arguments.pip_pid,
         "monitor_pid": os.getpid(),
         "monitor_log": "reports/environment_install.log",
-        "default_network_attempt": "failed: DNS unavailable in sandbox",
-        "network_authorized_attempt": "existing pip process retained without restarting downloads",
+        "pip_exit_code": None,
+        "pip_exit_code_note": "This monitor cannot read the exit code of an existing pip process.",
         "imports_verified": False,
-        "lightgbm_training_verified": False,
-        "requirements_lock_written": False,
+        "ngboost_training_verified": False,
     }
     try:
         while is_running(arguments.pip_pid):

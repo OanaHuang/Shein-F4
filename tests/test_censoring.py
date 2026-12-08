@@ -1,4 +1,4 @@
-"""Synthetic AFT cohort and bound checks with no model fitting."""
+"""Synthetic right-censored cohort and bound checks without model fitting."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from f4.aft_cohort import aft_fit_bounds, read_censored_fit
+from f4.censoring import censored_fit_bounds, read_censored_fit
 from f4.features import SHARED_COLUMNS
 
 
@@ -44,22 +44,19 @@ def load_supplement(frame, ids):
         return read_censored_fit(path, **ids, issue_cutoff=ISSUE_CUTOFF, label_cutoff=LABEL_CUTOFF)
 
 
-class AFTCohortTests(unittest.TestCase):
+class CensoringTests(unittest.TestCase):
     def test_shared_supplement_and_pay_time_bounds_in_model_order(self):
         frame, ids = fixture()
         original_read = pd.read_parquet
-        with patch('f4.aft_cohort.pd.read_parquet', wraps=original_read) as reader:
+        with patch('f4.censoring.pd.read_parquet', wraps=original_read) as reader:
             censored = load_supplement(frame, ids)
         self.assertEqual(reader.call_args_list[0].kwargs['columns'], ['pkg_no'])
         self.assertEqual(reader.call_args_list[1].kwargs['columns'], list(SHARED_COLUMNS))
         self.assertEqual(censored['pkg_no'].tolist(), ['0007', '0003'])
         fit = frame.set_index('pkg_no').loc[ids['fit_ids']]
-        lower, upper = aft_fit_bounds(fit, censored, LABEL_CUTOFF)
+        lower, upper = censored_fit_bounds(fit, censored, LABEL_CUTOFF)
         np.testing.assert_array_equal(lower, [72., 48., 120., 144.])
         np.testing.assert_array_equal(upper, [72., 48., np.inf, np.inf])
-        exact_lower, exact_upper = aft_fit_bounds(fit, None, LABEL_CUTOFF)
-        np.testing.assert_array_equal(exact_lower, [72., 48.])
-        np.testing.assert_array_equal(exact_upper, exact_lower)
 
     def test_future_and_holdout_label_values_do_not_change_bounds(self):
         frame, ids = fixture()
@@ -78,7 +75,7 @@ class AFTCohortTests(unittest.TestCase):
         for phase in ('holdout_ids', 'cal_ids', 'eval_ids'):
             with self.subTest(phase=phase):
                 original_read = pd.read_parquet
-                with patch('f4.aft_cohort.pd.read_parquet', wraps=original_read) as reader:
+                with patch('f4.censoring.pd.read_parquet', wraps=original_read) as reader:
                     with self.assertRaisesRegex(ValueError, 'overlap'):
                         load_supplement(frame, {**ids, phase: ['0003']})
                 self.assertEqual(reader.call_count, 1)
@@ -100,7 +97,7 @@ class AFTCohortTests(unittest.TestCase):
         bad_fit = fit.copy()
         bad_fit.loc['0001', 'sign_time'] = LABEL_CUTOFF
         with self.assertRaisesRegex(ValueError, 'signed strictly before'):
-            aft_fit_bounds(bad_fit, censored, LABEL_CUTOFF)
+            censored_fit_bounds(bad_fit, censored, LABEL_CUTOFF)
         censored.loc[0, 'pay_time'] = LABEL_CUTOFF
         with self.assertRaisesRegex(ValueError, 'pay_time <= issue_time'):
-            aft_fit_bounds(fit, censored, LABEL_CUTOFF)
+            censored_fit_bounds(fit, censored, LABEL_CUTOFF)

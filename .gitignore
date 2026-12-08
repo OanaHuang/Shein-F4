@@ -11,6 +11,7 @@ outputs/
 /reports/
 # Official document downloads are retained locally.
 /docs/templates/
+/official/tools/score.py
 # Local credentials and settings.
 .env
 .env.*

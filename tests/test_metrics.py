@@ -10,13 +10,7 @@ from f4.safety import require_preparation_mode, require_synthetic, TrainingNotAu
 
 
 class ScoreTests(unittest.TestCase):
-    def setUp(self):
-        path = Path(__file__).resolve().parents[1] / 'official/tools/score.py'
-        spec = importlib.util.spec_from_file_location('official_score', path)
-        self.official = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.official)
-
-    def test_official_boundaries_and_alignment(self):
+    def test_scoring_boundaries_and_alignment(self):
         truth = pd.DataFrame({'pkg_no': [f'SMOKE_{i:03}' for i in range(200)],
                               'lgs_company_nm': ['A'] * 100 + ['B'] * 100,
                               'y_total_hours': [100.] * 200})
@@ -24,9 +18,17 @@ class ScoreTests(unittest.TestCase):
                      + [99.] * 20 + [100.] * 80)
         pred = pd.DataFrame({'pkg_no': truth.pkg_no, 'pred_hours': T})
         score, groups = score_predictions(truth, pred.sample(frac=1, random_state=7))
-        expected = self.official.score(truth.lgs_company_nm, truth.y_total_hours, T)
-        for key in expected:
-            self.assertAlmostEqual(score[key], expected[key], places=10)
+        mean_error = 1.300015
+        self.assertAlmostEqual(score['ME'], mean_error)
+        self.assertAlmostEqual(score['B'], mean_error + 50)
+        self.assertAlmostEqual(score['A'], mean_error + 50)
+        path = Path(__file__).resolve().parents[1] / 'official/tools/score.py'
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location('official_score', path)
+            official = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(official)
+            for key, value in official.score(truth.lgs_company_nm, truth.y_total_hours, T).items():
+                self.assertAlmostEqual(score[key], value, places=10)
         first = groups.set_index('group').loc['A']
         self.assertEqual(first.ontime_rate, .90)
         self.assertEqual(first.severe_rate, .03)

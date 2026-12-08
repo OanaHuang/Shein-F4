@@ -62,8 +62,8 @@ def source_snapshot():
     files = []
     for directory, pattern in [('src', '*.py'), ('scripts', '*.py'), ('tests', '*.py'), ('configs', '*.yaml')]:
         files.extend((PROJECT_ROOT / directory).rglob(pattern))
-    files.extend(PROJECT_ROOT / name for name in ['AGENTS.md', 'README.md', 'pyproject.toml',
-                                                   'requirements.txt', 'requirements.lock.txt'])
+    files.extend(PROJECT_ROOT / name for name in ['README.md', 'pyproject.toml',
+                                                  'requirements.txt', 'requirements.lock.txt'])
     hashes = {str(path.relative_to(PROJECT_ROOT)): sha256_file(path) for path in sorted(files)}
     return hashes, configuration_hash(hashes)
 
@@ -78,7 +78,7 @@ class ExecutionInvalidatedError(RuntimeError):
 
 def execution_environment():
     versions = {}
-    for name in ['numpy', 'pandas', 'pyarrow', 'lightgbm', 'scikit-learn', 'PyYAML', 'xgboost', 'ngboost']:
+    for name in ['ngboost', 'numpy', 'pandas', 'pyarrow', 'PyYAML', 'scikit-learn', 'scipy', 'threadpoolctl']:
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -95,7 +95,9 @@ def execution_snapshot(extra_paths=()):
     Use an immutable source export when stronger execution isolation is needed.
     """
     files, _ = source_snapshot()
-    files['official/tools/score.py'] = sha256_file(PROJECT_ROOT / 'official/tools/score.py')
+    scorer = PROJECT_ROOT / 'official/tools/score.py'
+    if scorer.is_file():
+        files['official/tools/score.py'] = sha256_file(scorer)
     payload = {'schema_version': 1, 'files_sha256': files,
                'extra_files_sha256': {str(Path(p).resolve()): sha256_file(p)
                                       for p in sorted({str(Path(p).resolve()) for p in extra_paths})},

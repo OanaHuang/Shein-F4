@@ -146,14 +146,13 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         report = {
             'started_at': timestamp(), 'status': 'installing', 'phase': 'preparing',
-            'python_executable': sys.executable, 'venv': str(ROOT / '.venv'),
+            'python_executable': sys.executable, 'venv': sys.prefix,
             'installation_scope': 'project virtual environment only',
-            'requirements_source': 'requirements.txt',
+            'requirements_source': 'requirements.lock.txt',
             'manager': os.environ.get('F4_MANAGER', 'independent_session'),
             'worker_pid': os.getpid(),
             'monitor_log': 'reports/environment_install.log',
-            'imports_verified': False, 'lightgbm_training_verified': False,
-            'requirements_lock_written': False,
+            'imports_verified': False, 'ngboost_training_verified': False,
         }
         save(report)
         try:
@@ -175,7 +174,7 @@ def main():
                     sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
                     '--cache-dir', str(ROOT / '.cache/pip'),
                     '--timeout', '30', '--retries', '2', '--find-links',
-                    str(ROOT / '.cache/wheels'), '-r', str(ROOT / 'requirements.txt'),
+                    str(ROOT / '.cache/wheels'), '-r', str(ROOT / 'requirements.lock.txt'),
                 ])
                 report.update(pip_pid=process.pid, pip_process_running=True)
                 code = wait_for(process, report)

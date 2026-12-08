@@ -23,7 +23,7 @@ def _ngboost_components():
         from ngboost import NGBSurvival
         from ngboost.distns import LogNormal
     except (ImportError, OSError) as exc:
-        raise RuntimeError('NGBoost cannot load; install the optional NGBoost dependency') from exc
+        raise RuntimeError('NGBoost cannot load; install the dependencies in requirements.lock.txt') from exc
     return NGBSurvival, LogNormal
 
 

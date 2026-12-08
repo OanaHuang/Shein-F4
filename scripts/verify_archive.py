@@ -56,8 +56,11 @@ def main():
             manifest['archive']['extracted'] = True
             scorer = [target / item.filename for item in entries
                       if not item.is_dir() and Path(item.filename).name == 'score.py']
-            if len(scorer) == 1:
-                shutil.copy2(scorer[0], root / 'official/tools/score.py')
+            if len(scorer) != 1:
+                raise ValueError('Expected exactly one official scoring script in the archive')
+            scorer_path = root / 'official/tools/score.py'
+            scorer_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(scorer[0], scorer_path)
         manifest['archive'].update(bytes=archive.stat().st_size, sha256=digest,
                                    zip_verified=True, uncompressed_bytes=uncompressed,
                                    inventory=inventory, status='verified',

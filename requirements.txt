@@ -1,6 +1,8 @@
+ngboost>=0.5.11,<0.6
 numpy
 pandas
 pyarrow
-lightgbm
+PyYAML
 scikit-learn
-pyyaml
+scipy
+threadpoolctl
